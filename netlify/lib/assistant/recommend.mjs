@@ -38,6 +38,13 @@ const OUTPUT_SCHEMA = {
 
 let client
 
+// Opus and Sonnet can re-run a safety-declined request on another model server-side.
+// Haiku 5.5 has no server-side fallback, so its requests leave the option out.
+function refusalFallback(model) {
+  if (model.startsWith('claude-haiku')) return {}
+  return { betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' }
+}
+
 function getClient() {
   // Retries would blow the latency budget; the caller falls back instead.
   client ||= new Anthropic({ maxRetries: 0 })
@@ -55,13 +62,13 @@ function resolvePicks(picks, candidates) {
 }
 
 // One structured-output call ranks and explains candidates retrieval already found.
-export async function rankWithClaude({ question, stored, papers, timeoutMs }) {
+// `model` defaults to ASSISTANT_MODEL; the step 12 measurement script passes it to compare models.
+export async function rankWithClaude({ question, stored, papers, timeoutMs, model = MODEL }) {
   const response = await getClient().beta.messages.create(
     {
-      model: MODEL,
+      model,
       max_tokens: 2048,
-      betas: ['server-side-fallback-2026-07-01'],
-      fallbacks: 'default',
+      ...refusalFallback(model),
       output_config: {
         effort: 'low',
         format: { type: 'json_schema', schema: OUTPUT_SCHEMA },
@@ -90,6 +97,7 @@ export async function rankWithClaude({ question, stored, papers, timeoutMs }) {
     stored: resolvePicks(parsed.stored, stored),
     papers: resolvePicks(parsed.papers, papers),
     usage: { input: response.usage.input_tokens, output: response.usage.output_tokens },
+    model: response.model,
   }
 }
 

@@ -11,6 +11,9 @@ dist/
 .env*
 !.env.example
 
+# Local assistant measurement output (scripts/measure-assistant.mjs)
+assistant-latency-results.md
+
 # Logs
 *.log
 npm-debug.log*

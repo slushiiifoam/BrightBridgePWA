@@ -8,7 +8,8 @@
     "build": "vite build",
     "lint": "eslint .",
     "preview": "vite preview",
-    "test": "node --test --experimental-test-module-mocks netlify/lib/assistant/*.test.mjs"
+    "test": "node --test --experimental-test-module-mocks netlify/lib/assistant/*.test.mjs",
+    "measure": "node --env-file=.env scripts/measure-assistant.mjs"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.14.0",
