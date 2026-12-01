@@ -7,9 +7,12 @@
     "dev": "vite",
     "build": "vite build",
     "lint": "eslint .",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "node --test --experimental-test-module-mocks netlify/lib/assistant/*.test.mjs",
+    "measure": "node --env-file=.env scripts/measure-assistant.mjs"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.14.0",
     "@netlify/blobs": "^11.1.0",
     "@netlify/identity": "^2.0.0",
     "@supabase/supabase-js": "^2.116.0",
