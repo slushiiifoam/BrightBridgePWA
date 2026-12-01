@@ -64,20 +64,39 @@ async function searchOpenAlex(query, signal) {
   }))
 }
 
+// Once one index has answered with papers, wait at most this long for the other one.
+// Both indexes are sometimes slow; without this, one slow index costs the full 2.5 s.
+const SLOW_INDEX_GRACE_MS = 700
+
 // Query both indexes in parallel under one deadline and keep whatever arrives.
-export async function searchLiterature(query, timeoutMs) {
-  const signal = AbortSignal.timeout(timeoutMs)
+// Returns the papers plus which index failed and why, so callers can log or count it.
+export async function searchLiteratureWithStatus(query, timeoutMs) {
+  const controller = new AbortController()
+  const stop = (reason) => controller.abort(new Error(reason))
+  const deadline = setTimeout(stop, timeoutMs, `no answer within ${timeoutMs} ms`)
+  let grace
+  const startGrace = (papers) => {
+    if (papers.length && !grace) grace = setTimeout(stop, SLOW_INDEX_GRACE_MS, 'slower than the other index')
+    return papers
+  }
+
+  const sources = ['Europe PMC', 'OpenAlex']
   const settled = await Promise.allSettled([
-    searchEuropePmc(query.europePmc, signal),
-    searchOpenAlex(query.openAlex, signal),
+    searchEuropePmc(query.europePmc, controller.signal).then(startGrace),
+    searchOpenAlex(query.openAlex, controller.signal).then(startGrace),
   ])
+  clearTimeout(deadline)
+  clearTimeout(grace)
 
   const seen = new Set()
   const papers = []
-  for (const result of settled) {
+  const failed = []
+  settled.forEach((result, index) => {
     if (result.status !== 'fulfilled') {
-      console.warn('Literature search failed:', result.reason?.message)
-      continue
+      const reason = result.reason?.message || String(result.reason)
+      failed.push({ source: sources[index], reason })
+      console.warn(`Literature search failed (${sources[index]}): ${reason}`)
+      return
     }
     for (const paper of result.value) {
       const key = paper.doi || paper.title?.toLowerCase()
@@ -85,7 +104,11 @@ export async function searchLiterature(query, timeoutMs) {
       seen.add(key)
       papers.push(paper)
     }
-  }
+  })
 
-  return papers.slice(0, 10).map((paper, index) => ({ id: `p${index + 1}`, ...paper }))
+  return { papers: papers.slice(0, 10).map((paper, index) => ({ id: `p${index + 1}`, ...paper })), failed }
+}
+
+export async function searchLiterature(query, timeoutMs) {
+  return (await searchLiteratureWithStatus(query, timeoutMs)).papers
 }

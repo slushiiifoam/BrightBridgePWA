@@ -11,7 +11,9 @@ const SYSTEM_PROMPT = `You recommend resources inside BrightBridge, a relationsh
 
 You receive a user's question, a list of BrightBridge resources, and a list of peer-reviewed articles. Choose up to ${MAX_PICKS} BrightBridge resources and up to ${MAX_PICKS} articles that would genuinely help with the question, best first. Use only ids from the lists; never invent resources, links, or phone numbers. Choose fewer, or none, when nothing fits.
 
-For each pick write one plain sentence (under 25 words) addressed to the user, saying why it helps with their situation. Articles are research, so describe what the study looked at rather than giving advice from it. Write "note" as one warm sentence that acknowledges their situation; do not diagnose or give medical or legal advice. If the question suggests anyone may be unsafe, include a hotline from the BrightBridge list and say so in the note.`
+For each pick write one plain sentence (under 25 words) addressed to the user, saying why it helps with their situation. Articles are research, so describe what the study looked at rather than giving advice from it. Write "note" as one warm sentence that acknowledges their situation; do not diagnose or give medical or legal advice. If the question suggests anyone may be unsafe, include a hotline from the BrightBridge list and say so in the note.
+
+Never write phone numbers, text codes, links, or email addresses anywhere in your answer. The app shows each resource's contact details from its own data, so refer to a hotline by name only, for example "the hotline below".`
 
 const PICK_LIST = {
   type: 'array',
@@ -39,6 +41,27 @@ function candidatesMessage(question, stored, papers) {
   })
 }
 
+const DEFAULT_NOTE = 'Here are some resources that match what you described.'
+
+// Phone numbers, text codes, links, and emails must come from our own data, never from the
+// model's memory, where they can be outdated or made up. Ten or more digits with separators
+// is a phone number; a year range like "2012-2020" is shorter and passes.
+const CONTACT_DETAILS = [
+  /https?:\/\/|www\./i,
+  /[\w.+-]+@[\w-]+\.[a-z]{2,}/i,
+  /\+?\d[\d\s().-]{8,}\d/,
+  /\b(?:[Cc]all|[Tt]ext|[Dd]ial)\b(?:\s+(?:or|and|to|at|us|them|now|call|text|[A-Z]{2,}))*\s+\+?\d{3,}/,
+]
+
+export function hasContactDetails(text) {
+  return CONTACT_DETAILS.some((pattern) => pattern.test(text))
+}
+
+function defaultReason(candidate) {
+  if (candidate.summary) return candidate.summary
+  return `Peer-reviewed research${candidate.venue ? ` in ${candidate.venue}` : ''}.`
+}
+
 // Keep only picks whose ids exist so every link comes from our own data.
 function resolvePicks(picks, candidates) {
   const byId = new Map(candidates.map((candidate) => [candidate.id, candidate]))
@@ -46,13 +69,18 @@ function resolvePicks(picks, candidates) {
   return (Array.isArray(picks) ? picks : [])
     .filter((pick) => byId.has(pick?.id) && !seen.has(pick.id) && seen.add(pick.id))
     .slice(0, MAX_PICKS)
-    .map((pick) => ({ ...byId.get(pick.id), reason: String(pick.reason || '').slice(0, 300) }))
+    .map((pick) => {
+      const candidate = byId.get(pick.id)
+      const reason = String(pick.reason || '').slice(0, 300)
+      return { ...candidate, reason: reason && !hasContactDetails(reason) ? reason : defaultReason(candidate) }
+    })
 }
 
 function toResult(text, stored, papers, usage, model) {
   const parsed = JSON.parse(text || '{}')
+  const note = String(parsed.note || '').slice(0, 400)
   return {
-    note: String(parsed.note || '').slice(0, 400),
+    note: note && !hasContactDetails(note) ? note : DEFAULT_NOTE,
     stored: resolvePicks(parsed.stored, stored),
     papers: resolvePicks(parsed.papers, papers),
     usage,
@@ -93,31 +121,51 @@ export class ModelError extends Error {
   }
 }
 
+async function postGemini(model, apiKey, body, timeoutMs) {
+  const response = await fetch(`${GEMINI_URL}/${encodeURIComponent(model)}:generateContent`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+    body,
+    signal: AbortSignal.timeout(timeoutMs),
+  })
+  const payload = await response.json().catch(() => ({}))
+  if (!response.ok) {
+    // 429 means the free tier's per-minute or per-day limit was hit; 503 means the model is overloaded.
+    throw new ModelError(`Gemini ${response.status}: ${payload.error?.message || response.statusText}`, response.status)
+  }
+  return payload
+}
+
+// "Overloaded" (503) and internal errors (500) usually come back within a second, so one
+// immediate retry fits in the window. Timeouts and rate limits are not retried.
+const RETRY_STATUSES = new Set([500, 503])
+const MIN_RETRY_WINDOW_MS = 2000
+
 export async function rankWithGemini({ question, stored, papers, timeoutMs, model = MODEL }) {
   const apiKey = process.env.GEMINI_API_KEY
   if (!apiKey) throw new ModelError('GEMINI_API_KEY is not set.')
 
-  // One plain REST call; the timeout aborts it and the caller falls back instead of retrying.
-  const response = await fetch(`${GEMINI_URL}/${encodeURIComponent(model)}:generateContent`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
-      contents: [{ role: 'user', parts: [{ text: candidatesMessage(question, stored, papers) }] }],
-      generationConfig: {
-        maxOutputTokens: 2048,
-        responseMimeType: 'application/json',
-        responseJsonSchema: GEMINI_SCHEMA,
-        thinkingConfig: { thinkingLevel: thinkingLevel(model) },
-      },
-    }),
-    signal: AbortSignal.timeout(timeoutMs),
+  const deadline = Date.now() + timeoutMs
+  const body = JSON.stringify({
+    systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+    contents: [{ role: 'user', parts: [{ text: candidatesMessage(question, stored, papers) }] }],
+    generationConfig: {
+      maxOutputTokens: 2048,
+      responseMimeType: 'application/json',
+      responseJsonSchema: GEMINI_SCHEMA,
+      thinkingConfig: { thinkingLevel: thinkingLevel(model) },
+    },
   })
 
-  const payload = await response.json().catch(() => ({}))
-  if (!response.ok) {
-    // 429 means the free tier's per-minute or per-day limit was hit.
-    throw new ModelError(`Gemini ${response.status}: ${payload.error?.message || response.statusText}`, response.status)
+  let payload
+  let retried = false
+  try {
+    payload = await postGemini(model, apiKey, body, timeoutMs)
+  } catch (error) {
+    const left = deadline - Date.now()
+    if (!RETRY_STATUSES.has(error.status) || left < MIN_RETRY_WINDOW_MS) throw error
+    retried = true
+    payload = await postGemini(model, apiKey, body, left)
   }
 
   if (payload.promptFeedback?.blockReason) {
@@ -138,7 +186,7 @@ export async function rankWithGemini({ question, stored, papers, timeoutMs, mode
     // Thinking tokens are billed as output on the paid tier.
     output: (meta.candidatesTokenCount || 0) + (meta.thoughtsTokenCount || 0),
   }
-  return toResult(text, stored, papers, usage, payload.modelVersion || model)
+  return { ...toResult(text, stored, papers, usage, payload.modelVersion || model), retried }
 }
 
 // ---------- Claude (set ASSISTANT_MODEL=claude-opus-5-5 or claude-haiku-5-5) ----------
@@ -192,12 +240,12 @@ export function rankCandidates(options) {
 // Deterministic answer used when the model is slow, down, or declines.
 export function fallbackRanking({ stored, papers }) {
   return {
-    note: 'Here are some resources that match what you described.',
-    stored: stored.slice(0, MAX_PICKS).map((resource) => ({ ...resource, reason: resource.summary })),
+    note: DEFAULT_NOTE,
+    stored: stored.slice(0, MAX_PICKS).map((resource) => ({ ...resource, reason: defaultReason(resource) })),
     papers: papers
       .slice()
       .sort((a, b) => b.citedBy - a.citedBy)
       .slice(0, MAX_PICKS)
-      .map((paper) => ({ ...paper, reason: `Peer-reviewed research${paper.venue ? ` in ${paper.venue}` : ''}.` })),
+      .map((paper) => ({ ...paper, reason: defaultReason(paper) })),
   }
 }

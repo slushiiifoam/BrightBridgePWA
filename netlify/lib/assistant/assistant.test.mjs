@@ -47,6 +47,7 @@ process.env.GEMINI_API_KEY = 'test-key'
 delete process.env.ASSISTANT_MODEL
 const { default: handler } = await import('../../functions/assistant.mjs')
 const { rankCandidates } = await import('./recommend.mjs')
+const { searchLiteratureWithStatus, buildLiteratureQuery } = await import('./scholarly.mjs')
 
 const MODEL_HOSTS = ['generativelanguage.googleapis.com', 'api.anthropic.com']
 
@@ -229,4 +230,62 @@ test('Claude models still work through the same ranking call', async () => {
   assert.equal(modelRequests[0].body.fallbacks, undefined)
   assert.deepEqual(result.stored.map((item) => item.id), ['help-friend'])
   assert.deepEqual(result.papers.map((item) => item.id), ['p3'])
+})
+
+function geminiStatusThen(statuses) {
+  let call = 0
+  return async (input, init) => {
+    if (String(input).includes('generativelanguage.googleapis.com') && call < statuses.length) {
+      call += 1
+      modelCalls += 1
+      const status = statuses[call - 1]
+      return Response.json({ error: { code: status, message: 'This model is currently experiencing high demand.' } }, { status })
+    }
+    return fakeFetch(input, init)
+  }
+}
+
+test('one Gemini "overloaded" (503) answer is retried within the window', async () => {
+  mock.method(globalThis, 'fetch', geminiStatusThen([503]))
+  const body = await (await ask('My friend and I keep fighting over small things')).json()
+  assert.equal(body.degraded, false)
+  assert.equal(modelCalls, 2)
+  assert.deepEqual(body.stored.map((item) => item.id), ['help-friend'])
+})
+
+test('a second 503 is not retried again: the answer degrades and is refunded', async () => {
+  mock.method(globalThis, 'fetch', geminiStatusThen([503, 503]))
+  const body = await (await ask('My friend and I keep fighting over small things')).json()
+  assert.equal(body.degraded, true)
+  assert.equal(modelCalls, 2)
+  assert.equal(body.usage.remaining, 5)
+})
+
+test('phone numbers and links the model writes are replaced with our own text', async () => {
+  modelReply = {
+    note: 'Please call the hotline at 1-800-799-7233 or text START to 88788.',
+    stored: [{ id: 'help-friend', reason: 'Visit https://example.com for more.' }],
+    papers: [{ id: 'p3', reason: 'Followed adolescents from 2012-2020 across 1,200 students.' }],
+  }
+  const body = await (await ask('My friend and I keep fighting over small things')).json()
+  assert.equal(body.degraded, false)
+  assert.ok(!/\d{3}/.test(body.note), body.note)
+  assert.ok(!body.stored[0].reason.includes('http'), body.stored[0].reason)
+  assert.equal(body.papers[0].reason, 'Followed adolescents from 2012-2020 across 1,200 students.')
+})
+
+test('a slow literature index gets a short grace period, not the whole deadline', async () => {
+  mock.method(globalThis, 'fetch', async (input, init) => {
+    const url = String(input)
+    if (url.includes('openalex')) {
+      await wait(60000, init.signal)
+    }
+    return fakeFetch(input, init)
+  })
+  const started = Date.now()
+  const { papers, failed } = await searchLiteratureWithStatus(buildLiteratureQuery(['friendship']), 2500)
+  const elapsed = Date.now() - started
+  assert.ok(elapsed < 1500, `took ${elapsed}ms`)
+  assert.equal(papers.length, 2)
+  assert.deepEqual(failed.map((failure) => failure.source), ['OpenAlex'])
 })

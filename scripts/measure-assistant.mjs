@@ -25,7 +25,7 @@ import {
   rankStoredResources,
   relevantHotlines,
 } from '../netlify/lib/assistant/retrieval.mjs'
-import { buildLiteratureQuery, searchLiterature } from '../netlify/lib/assistant/scholarly.mjs'
+import { buildLiteratureQuery, searchLiteratureWithStatus } from '../netlify/lib/assistant/scholarly.mjs'
 
 // Same limits as the endpoint.
 const TOTAL_BUDGET_MS = 9000
@@ -99,11 +99,26 @@ const literatureCache = new Map()
 
 async function literatureFor(topics) {
   const query = buildLiteratureQuery(topics)
-  if (literatureCache.has(query.key)) return { papers: literatureCache.get(query.key), ms: 0, cached: true }
+  if (literatureCache.has(query.key)) return { papers: literatureCache.get(query.key), ms: 0, cached: true, failed: [] }
   const started = Date.now()
-  const papers = await searchLiterature(query, LITERATURE_TIMEOUT_MS)
+  const { papers, failed } = await searchLiteratureWithStatus(query, LITERATURE_TIMEOUT_MS)
   if (papers.length) literatureCache.set(query.key, papers)
-  return { papers, ms: Date.now() - started, cached: false }
+  return { papers, ms: Date.now() - started, cached: false, failed }
+}
+
+function failureKind(error) {
+  const status = Number(error?.status)
+  if (status === 429) return 'rate limit (429)'
+  if (status === 503) return 'overloaded (503)'
+  if (status) return `error ${status}`
+  if (error?.name === 'TimeoutError') return 'timeout'
+  return 'other'
+}
+
+function countBy(values) {
+  const counts = new Map()
+  for (const value of values) counts.set(value, (counts.get(value) || 0) + 1)
+  return [...counts].map(([value, count]) => `${count}× ${value}`).join(', ')
 }
 
 async function askModel(model, question, stored, papers, literatureMs) {
@@ -111,12 +126,13 @@ async function askModel(model, question, stored, papers, literatureMs) {
   const window = Math.min(MODEL_TIMEOUT_MS, TOTAL_BUDGET_MS - literatureMs)
   try {
     const result = await rankCandidates({ question, stored, papers, timeoutMs: window, model })
-    return { result, ms: Date.now() - started, degraded: false }
+    return { result, ms: Date.now() - started, degraded: false, retried: Boolean(result.retried) }
   } catch (error) {
     return {
       result: fallbackRanking({ stored, papers }),
       ms: Date.now() - started,
       degraded: true,
+      failure: failureKind(error),
       rateLimited: Number(error?.status) === 429,
       error: `${error?.name || 'Error'}: ${error?.message || error}`,
     }
@@ -135,6 +151,7 @@ async function main() {
   }
 
   const rows = []
+  const liveSearches = []
   const rateLimitStreak = new Map()
   const stopped = new Set()
   console.log(`Measuring ${QUESTIONS.length} questions on ${models.join(', ')}. This takes a few minutes.\n`)
@@ -148,6 +165,7 @@ async function main() {
     const topics = matchTopics(normalized)
     const stored = [...relevantHotlines(topics), ...rankStoredResources(normalized, topics)]
     const literature = await literatureFor(topics)
+    if (!literature.cached) liveSearches.push(literature)
 
     // Alternate which model goes first so neither always gets the warmer connection.
     const order = (index % 2 ? models.slice().reverse() : models).filter((model) => !stopped.has(model))
@@ -171,6 +189,8 @@ async function main() {
         totalMs: literature.ms + answer.ms,
         degraded: answer.degraded,
         rateLimited: Boolean(answer.rateLimited),
+        retried: Boolean(answer.retried),
+        failure: answer.failure,
         error: answer.error,
         usage: answer.result.usage,
         answeredBy: answer.result.model,
@@ -182,6 +202,7 @@ async function main() {
       console.log(
         `#${row.n} ${model.padEnd(17)} total ${seconds(row.totalMs).padStart(6)}` +
           ` (literature ${row.literatureCached ? 'cached' : seconds(row.literatureMs)}, model ${seconds(row.modelMs)})` +
+          `${row.retried ? '  retried after 503' : ''}` +
           `${row.degraded ? `  DEGRADED ${row.error}` : ''}`,
       )
       if (!isClaude(model) && PAUSE_MS > 0) await wait(PAUSE_MS)
@@ -209,6 +230,16 @@ async function main() {
   })
   const liveRows = [...new Map(rows.filter((row) => !row.literatureCached).map((row) => [row.n, row])).values()]
   const live = stats(liveRows.map((row) => row.literatureMs))
+  const literatureFailures = liveSearches.flatMap((search) => search.failed.map((failure) => failure.source))
+
+  const reasons = summary
+    .map((s) => {
+      const mine = rows.filter((row) => row.model === s.model)
+      const why = countBy(mine.filter((row) => row.degraded).map((row) => row.failure))
+      const retried = mine.filter((row) => row.retried).length
+      return `- ${s.model}: ${why || 'none'}${retried ? `; ${retried} answered after one retry` : ''}`
+    })
+    .join('\n')
 
   const table = [
     '| Model | Average total | p90 | Worst | First request | Model avg | ≤ 5 s | > 10 s | Degraded | Paid-tier cost per request |',
@@ -232,6 +263,10 @@ async function main() {
     table,
     '',
     `Live literature searches: ${liveRows.length} of ${QUESTIONS.length} questions, average ${seconds(live.avg)}, worst ${seconds(live.max)}. The rest reused a cached topic pair.`,
+    `Literature index failures: ${countBy(literatureFailures) || 'none'}.`,
+    '',
+    'Why requests fell back to the plain ranking:',
+    reasons,
     '',
     '## Answers',
     '',
@@ -252,6 +287,8 @@ async function main() {
 
   await writeFile('assistant-latency-results.md', report)
   console.log(`\n${table}\n`)
+  console.log(`Why requests fell back:\n${reasons}`)
+  console.log(`Literature index failures: ${countBy(literatureFailures) || 'none'}\n`)
   console.log('Every answer is in assistant-latency-results.md (not committed). Compare the two models there.')
 }
 
