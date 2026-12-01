@@ -1,7 +1,7 @@
 import { getUser, verifyRequestOrigin } from '@netlify/identity'
 import { getStore } from '@netlify/blobs'
 import { QuotaExceededError, readUsage, refundRequest, reserveRequest } from '../lib/assistant/quota.mjs'
-import { fallbackRanking, MODEL, rankWithClaude } from '../lib/assistant/recommend.mjs'
+import { fallbackRanking, MODEL, rankCandidates } from '../lib/assistant/recommend.mjs'
 import {
   crisisResources,
   detectCrisis,
@@ -83,7 +83,7 @@ async function answer(question, normalized, uuid, usage, context, startedAt) {
 
   if (modelWindow >= MIN_MODEL_WINDOW_MS && (stored.length || papers.length)) {
     try {
-      result = await rankWithClaude({ question, stored, papers, timeoutMs: modelWindow })
+      result = await rankCandidates({ question, stored, papers, timeoutMs: modelWindow })
     } catch (error) {
       console.warn('Assistant model call failed:', error?.name, error?.message)
     }
@@ -104,7 +104,7 @@ async function answer(question, normalized, uuid, usage, context, startedAt) {
     papers: papers.length,
     literatureCached: cached,
     degraded,
-    model: degraded ? null : MODEL,
+    model: degraded ? null : result.model || MODEL,
     tokens: result.usage || null,
   }))
 

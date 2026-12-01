@@ -1,6 +1,6 @@
 // Run with: npm test
 // Exercises the assistant function end to end with in-memory Blobs, a fake Identity user,
-// and a fetch stub standing in for Europe PMC, OpenAlex, and the Claude API.
+// and a fetch stub standing in for Europe PMC, OpenAlex, and the Gemini and Claude APIs.
 import assert from 'node:assert/strict'
 import { afterEach, beforeEach, mock, test } from 'node:test'
 
@@ -43,12 +43,18 @@ mock.module('@netlify/identity', {
 })
 
 process.env.ANTHROPIC_API_KEY = 'test-key'
+process.env.GEMINI_API_KEY = 'test-key'
+delete process.env.ASSISTANT_MODEL
 const { default: handler } = await import('../../functions/assistant.mjs')
+const { rankCandidates } = await import('./recommend.mjs')
+
+const MODEL_HOSTS = ['generativelanguage.googleapis.com', 'api.anthropic.com']
 
 let modelReply
 let modelDelayMs
 let literatureDelayMs
 let modelCalls
+let modelRequests
 
 function wait(ms, signal) {
   return new Promise((resolve, reject) => {
@@ -84,8 +90,19 @@ async function fakeFetch(input, init = {}) {
       ],
     })
   }
+  if (url.includes('generativelanguage.googleapis.com')) {
+    modelCalls += 1
+    modelRequests.push({ url, body: JSON.parse(init.body) })
+    await wait(modelDelayMs, signal)
+    return Response.json({
+      candidates: [{ content: { role: 'model', parts: [{ text: JSON.stringify(modelReply) }] }, finishReason: 'STOP' }],
+      usageMetadata: { promptTokenCount: 900, candidatesTokenCount: 150, thoughtsTokenCount: 20 },
+      modelVersion: 'gemini-test',
+    })
+  }
   if (url.includes('api.anthropic.com')) {
     modelCalls += 1
+    modelRequests.push({ url, body: JSON.parse(init.body) })
     await wait(modelDelayMs, signal)
     return Response.json({
       id: 'msg_test',
@@ -114,6 +131,7 @@ function ask(question) {
 beforeEach(() => {
   blobs.clear()
   modelCalls = 0
+  modelRequests = []
   modelDelayMs = 50
   literatureDelayMs = 20
   modelReply = {
@@ -142,7 +160,7 @@ test('never sends the user text to the literature APIs', async () => {
   await ask('My friend Jordan Smith keeps fighting with me')
   const literatureUrls = globalThis.fetch.mock.calls
     .map((call) => String(call.arguments[0]))
-    .filter((url) => !url.includes('anthropic'))
+    .filter((url) => !MODEL_HOSTS.some((host) => url.includes(host)))
   assert.ok(literatureUrls.length > 0)
   for (const url of literatureUrls) assert.ok(!decodeURIComponent(url).toLowerCase().includes('jordan'))
 })
@@ -178,4 +196,37 @@ test('slow literature and a hung model still answer under 10 seconds, degraded a
   assert.equal(body.degraded, true)
   assert.ok(body.stored.length > 0)
   assert.equal(body.usage.remaining, 5)
+})
+
+test('the default model is Gemini, with structured JSON output and the key in a header', async () => {
+  await ask('My friend and I keep fighting over small things')
+  assert.equal(modelRequests.length, 1)
+  const [{ url, body }] = modelRequests
+  assert.ok(url.startsWith('https://generativelanguage.googleapis.com/v1beta/models/gemini-'))
+  assert.ok(!url.includes('test-key'))
+  assert.equal(body.generationConfig.responseMimeType, 'application/json')
+  assert.deepEqual(body.generationConfig.responseJsonSchema.required, ['note', 'stored', 'papers'])
+})
+
+test('a Gemini rate limit falls back to the plain ranking and refunds the request', async () => {
+  mock.method(globalThis, 'fetch', async (input, init) => {
+    if (String(input).includes('generativelanguage.googleapis.com')) {
+      return Response.json({ error: { code: 429, message: 'Quota exceeded', status: 'RESOURCE_EXHAUSTED' } }, { status: 429 })
+    }
+    return fakeFetch(input, init)
+  })
+  const body = await (await ask('My friend and I keep fighting over small things')).json()
+  assert.equal(body.degraded, true)
+  assert.ok(body.stored.length > 0)
+  assert.equal(body.usage.remaining, 5)
+})
+
+test('Claude models still work through the same ranking call', async () => {
+  const stored = [{ id: 'help-friend', title: 'Friend Relationships', summary: 'Help with friendships.' }]
+  const papers = [{ id: 'p3', title: 'Friendship quality in adolescence', venue: 'Dev Psych', year: 2021 }]
+  const result = await rankCandidates({ question: 'fighting with my friend', stored, papers, timeoutMs: 5000, model: 'claude-haiku-5-5' })
+  assert.ok(modelRequests[0].url.includes('api.anthropic.com'))
+  assert.equal(modelRequests[0].body.fallbacks, undefined)
+  assert.deepEqual(result.stored.map((item) => item.id), ['help-friend'])
+  assert.deepEqual(result.papers.map((item) => item.id), ['p3'])
 })

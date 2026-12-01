@@ -1,6 +1,10 @@
 import Anthropic from '@anthropic-ai/sdk'
 
-export const MODEL = process.env.ASSISTANT_MODEL || 'claude-opus-5-5'
+// The model name picks the provider: gemini-* uses the Gemini API (GEMINI_API_KEY),
+// claude-* uses the Claude API (ANTHROPIC_API_KEY). Gemini's free tier is the default.
+// Before launch, read the Gemini provider note in the design doc: Google's terms do not
+// allow the Gemini API in apps likely to be used by people under 18.
+export const MODEL = process.env.ASSISTANT_MODEL || 'gemini-3.1-flash-lite'
 const MAX_PICKS = 3
 
 const SYSTEM_PROMPT = `You recommend resources inside BrightBridge, a relationship-support app for teens and young adults.
@@ -9,32 +13,135 @@ You receive a user's question, a list of BrightBridge resources, and a list of p
 
 For each pick write one plain sentence (under 25 words) addressed to the user, saying why it helps with their situation. Articles are research, so describe what the study looked at rather than giving advice from it. Write "note" as one warm sentence that acknowledges their situation; do not diagnose or give medical or legal advice. If the question suggests anyone may be unsafe, include a hotline from the BrightBridge list and say so in the note.`
 
+const PICK_LIST = {
+  type: 'array',
+  items: {
+    type: 'object',
+    additionalProperties: false,
+    required: ['id', 'reason'],
+    properties: { id: { type: 'string' }, reason: { type: 'string' } },
+  },
+}
+
 const OUTPUT_SCHEMA = {
   type: 'object',
   additionalProperties: false,
   required: ['note', 'stored', 'papers'],
-  properties: {
-    note: { type: 'string' },
-    stored: {
-      type: 'array',
-      items: {
-        type: 'object',
-        additionalProperties: false,
-        required: ['id', 'reason'],
-        properties: { id: { type: 'string' }, reason: { type: 'string' } },
-      },
-    },
-    papers: {
-      type: 'array',
-      items: {
-        type: 'object',
-        additionalProperties: false,
-        required: ['id', 'reason'],
-        properties: { id: { type: 'string' }, reason: { type: 'string' } },
-      },
-    },
-  },
+  properties: { note: { type: 'string' }, stored: PICK_LIST, papers: PICK_LIST },
 }
+
+// Only our own short fields go to the model, never links or phone numbers.
+function candidatesMessage(question, stored, papers) {
+  return JSON.stringify({
+    question,
+    brightbridge_resources: stored.map(({ id, title, summary }) => ({ id, title, summary })),
+    articles: papers.map(({ id, title, venue, year }) => ({ id, title, journal: venue, year })),
+  })
+}
+
+// Keep only picks whose ids exist so every link comes from our own data.
+function resolvePicks(picks, candidates) {
+  const byId = new Map(candidates.map((candidate) => [candidate.id, candidate]))
+  const seen = new Set()
+  return (Array.isArray(picks) ? picks : [])
+    .filter((pick) => byId.has(pick?.id) && !seen.has(pick.id) && seen.add(pick.id))
+    .slice(0, MAX_PICKS)
+    .map((pick) => ({ ...byId.get(pick.id), reason: String(pick.reason || '').slice(0, 300) }))
+}
+
+function toResult(text, stored, papers, usage, model) {
+  const parsed = JSON.parse(text || '{}')
+  return {
+    note: String(parsed.note || '').slice(0, 400),
+    stored: resolvePicks(parsed.stored, stored),
+    papers: resolvePicks(parsed.papers, papers),
+    usage,
+    model,
+  }
+}
+
+// ---------- Gemini (default) ----------
+
+const GEMINI_URL = 'https://generativelanguage.googleapis.com/v1beta/models'
+
+// Flash-Lite thinks least by default; bigger Flash models default to more thinking,
+// so ask for a low level to stay inside the latency budget. ASSISTANT_THINKING_LEVEL overrides it.
+function thinkingLevel(model) {
+  if (process.env.ASSISTANT_THINKING_LEVEL) return process.env.ASSISTANT_THINKING_LEVEL.toUpperCase()
+  return model.includes('flash-lite') ? 'MINIMAL' : 'LOW'
+}
+
+// Structured output on Gemini takes a JSON Schema; leave out additionalProperties to keep it
+// to the basic keywords. resolvePicks drops anything unexpected anyway.
+function withoutAdditionalProperties(schema) {
+  if (Array.isArray(schema)) return schema.map(withoutAdditionalProperties)
+  if (!schema || typeof schema !== 'object') return schema
+  return Object.fromEntries(
+    Object.entries(schema)
+      .filter(([key]) => key !== 'additionalProperties')
+      .map(([key, value]) => [key, withoutAdditionalProperties(value)]),
+  )
+}
+
+const GEMINI_SCHEMA = withoutAdditionalProperties(OUTPUT_SCHEMA)
+
+export class ModelError extends Error {
+  constructor(message, status) {
+    super(message)
+    this.name = 'ModelError'
+    this.status = status
+  }
+}
+
+export async function rankWithGemini({ question, stored, papers, timeoutMs, model = MODEL }) {
+  const apiKey = process.env.GEMINI_API_KEY
+  if (!apiKey) throw new ModelError('GEMINI_API_KEY is not set.')
+
+  // One plain REST call; the timeout aborts it and the caller falls back instead of retrying.
+  const response = await fetch(`${GEMINI_URL}/${encodeURIComponent(model)}:generateContent`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+      contents: [{ role: 'user', parts: [{ text: candidatesMessage(question, stored, papers) }] }],
+      generationConfig: {
+        maxOutputTokens: 2048,
+        responseMimeType: 'application/json',
+        responseJsonSchema: GEMINI_SCHEMA,
+        thinkingConfig: { thinkingLevel: thinkingLevel(model) },
+      },
+    }),
+    signal: AbortSignal.timeout(timeoutMs),
+  })
+
+  const payload = await response.json().catch(() => ({}))
+  if (!response.ok) {
+    // 429 means the free tier's per-minute or per-day limit was hit.
+    throw new ModelError(`Gemini ${response.status}: ${payload.error?.message || response.statusText}`, response.status)
+  }
+
+  if (payload.promptFeedback?.blockReason) {
+    throw new ModelError(`Gemini blocked the prompt: ${payload.promptFeedback.blockReason}`)
+  }
+  const candidate = payload.candidates?.[0]
+  if (candidate?.finishReason !== 'STOP') {
+    throw new ModelError(`Gemini stopped early: ${candidate?.finishReason || 'no answer'}`)
+  }
+
+  const text = (candidate.content?.parts || [])
+    .filter((part) => !part.thought && typeof part.text === 'string')
+    .map((part) => part.text)
+    .join('')
+  const meta = payload.usageMetadata || {}
+  const usage = {
+    input: meta.promptTokenCount || 0,
+    // Thinking tokens are billed as output on the paid tier.
+    output: (meta.candidatesTokenCount || 0) + (meta.thoughtsTokenCount || 0),
+  }
+  return toResult(text, stored, papers, usage, payload.modelVersion || model)
+}
+
+// ---------- Claude (set ASSISTANT_MODEL=claude-opus-5-5 or claude-haiku-5-5) ----------
 
 let client
 
@@ -51,18 +158,6 @@ function getClient() {
   return client
 }
 
-// Keep only picks whose ids exist so every link comes from our own data.
-function resolvePicks(picks, candidates) {
-  const byId = new Map(candidates.map((candidate) => [candidate.id, candidate]))
-  const seen = new Set()
-  return (Array.isArray(picks) ? picks : [])
-    .filter((pick) => byId.has(pick?.id) && !seen.has(pick.id) && seen.add(pick.id))
-    .slice(0, MAX_PICKS)
-    .map((pick) => ({ ...byId.get(pick.id), reason: String(pick.reason || '').slice(0, 300) }))
-}
-
-// One structured-output call ranks and explains candidates retrieval already found.
-// `model` defaults to ASSISTANT_MODEL; the step 12 measurement script passes it to compare models.
 export async function rankWithClaude({ question, stored, papers, timeoutMs, model = MODEL }) {
   const response = await getClient().beta.messages.create(
     {
@@ -74,31 +169,24 @@ export async function rankWithClaude({ question, stored, papers, timeoutMs, mode
         format: { type: 'json_schema', schema: OUTPUT_SCHEMA },
       },
       system: SYSTEM_PROMPT,
-      messages: [
-        {
-          role: 'user',
-          content: JSON.stringify({
-            question,
-            brightbridge_resources: stored.map(({ id, title, summary }) => ({ id, title, summary })),
-            articles: papers.map(({ id, title, venue, year }) => ({ id, title, journal: venue, year })),
-          }),
-        },
-      ],
+      messages: [{ role: 'user', content: candidatesMessage(question, stored, papers) }],
     },
     { timeout: timeoutMs },
   )
 
   if (response.stop_reason === 'refusal') throw new Error('The model declined this request.')
   const text = response.content.find((block) => block.type === 'text')?.text
-  const parsed = JSON.parse(text || '{}')
+  const usage = { input: response.usage.input_tokens, output: response.usage.output_tokens }
+  return toResult(text, stored, papers, usage, response.model)
+}
 
-  return {
-    note: String(parsed.note || '').slice(0, 400),
-    stored: resolvePicks(parsed.stored, stored),
-    papers: resolvePicks(parsed.papers, papers),
-    usage: { input: response.usage.input_tokens, output: response.usage.output_tokens },
-    model: response.model,
-  }
+// ---------- Shared ----------
+
+// One structured-output call ranks and explains candidates retrieval already found.
+// `model` defaults to ASSISTANT_MODEL; the step 12 measurement script passes it to compare models.
+export function rankCandidates(options) {
+  const model = options.model || MODEL
+  return model.startsWith('claude-') ? rankWithClaude({ ...options, model }) : rankWithGemini({ ...options, model })
 }
 
 // Deterministic answer used when the model is slow, down, or declines.

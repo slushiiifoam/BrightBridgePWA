@@ -1,18 +1,23 @@
 // Roadmap step 12: measure the assistant's real latency and cost without Netlify.
 //
 // Sends 20 sample questions through the same steps as netlify/functions/assistant.mjs
-// (topics -> catalog -> literature -> Claude) against the real Europe PMC, OpenAlex,
-// and Claude APIs, one question at a time, for each model. Login, the daily quota,
+// (topics -> catalog -> literature -> model) against the real Europe PMC, OpenAlex,
+// and model APIs, one question at a time, for each model. Login, the daily quota,
 // and Blobs are skipped; on Netlify they add about 0.2 s (see the latency budget in the design notes).
 //
-// Usage (from the repo root, with ANTHROPIC_API_KEY in .env):
-//   npm run measure
-//   npm run measure -- claude-haiku-5-5            (one model only)
+// Usage (from the repo root, with GEMINI_API_KEY in .env):
+//   npm run measure                                  (gemini-3.1-flash-lite and gemini-3.5-flash)
+//   npm run measure -- gemini-3.1-flash-lite         (one model only)
+//   npm run measure -- claude-haiku-5-5              (needs ANTHROPIC_API_KEY)
+//
+// Gemini's free tier allows only a few requests per minute and per day, so the script pauses
+// between Gemini calls (MEASURE_PAUSE_MS, default 4000) and stops using a model after two
+// rate-limit errors in a row. Your current limits are on the rate-limit page in Google AI Studio.
 //
 // Prints a summary table and writes every answer to assistant-latency-results.md
 // (git-ignored) so the two models' picks can be compared for quality.
 import { writeFile } from 'node:fs/promises'
-import { fallbackRanking, rankWithClaude } from '../netlify/lib/assistant/recommend.mjs'
+import { fallbackRanking, rankCandidates } from '../netlify/lib/assistant/recommend.mjs'
 import {
   detectCrisis,
   matchTopics,
@@ -27,11 +32,20 @@ const TOTAL_BUDGET_MS = 9000
 const LITERATURE_TIMEOUT_MS = 2500
 const MODEL_TIMEOUT_MS = 6000
 
-// USD per million tokens (input, output), Anthropic API list prices.
+const DEFAULT_MODELS = ['gemini-3.1-flash-lite', 'gemini-3.5-flash']
+const PAUSE_MS = Number(process.env.MEASURE_PAUSE_MS ?? 4000)
+
+// USD per million tokens (input, output) on the paid tier, from the providers' price pages.
+// Gemini's free tier costs nothing; these show what the same traffic would cost once paid.
 const PRICES = {
+  'gemini-3.1-flash-lite': [0.25, 1.5],
+  'gemini-3.5-flash': [1.5, 9],
   'claude-opus-5-5': [4, 20],
   'claude-haiku-5-5': [0.1, 0.5],
 }
+
+const isClaude = (model) => model.startsWith('claude-')
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 // Everyday questions covering every topic, none of them crisis language.
 // Some share a topic pair on purpose, like real traffic, so the literature cache gets hits.
@@ -60,7 +74,7 @@ const QUESTIONS = [
 
 function modelsFromArgs() {
   const models = process.argv.slice(2).filter((arg) => !arg.startsWith('-'))
-  return models.length ? models : Object.keys(PRICES)
+  return models.length ? models : DEFAULT_MODELS
 }
 
 function cost(model, usage) {
@@ -96,26 +110,33 @@ async function askModel(model, question, stored, papers, literatureMs) {
   const started = Date.now()
   const window = Math.min(MODEL_TIMEOUT_MS, TOTAL_BUDGET_MS - literatureMs)
   try {
-    const result = await rankWithClaude({ question, stored, papers, timeoutMs: window, model })
+    const result = await rankCandidates({ question, stored, papers, timeoutMs: window, model })
     return { result, ms: Date.now() - started, degraded: false }
   } catch (error) {
     return {
       result: fallbackRanking({ stored, papers }),
       ms: Date.now() - started,
       degraded: true,
+      rateLimited: Number(error?.status) === 429,
       error: `${error?.name || 'Error'}: ${error?.message || error}`,
     }
   }
 }
 
 async function main() {
-  if (!process.env.ANTHROPIC_API_KEY && !process.env.ANTHROPIC_AUTH_TOKEN) {
-    console.error('ANTHROPIC_API_KEY is not set. Add it to .env, then run: npm run measure')
+  const models = modelsFromArgs()
+  if (models.some((model) => !isClaude(model)) && !process.env.GEMINI_API_KEY) {
+    console.error('GEMINI_API_KEY is not set. Get a free key at https://aistudio.google.com/apikey, add it to .env, then run: npm run measure')
+    process.exit(1)
+  }
+  if (models.some(isClaude) && !process.env.ANTHROPIC_API_KEY) {
+    console.error('ANTHROPIC_API_KEY is not set. Add it to .env to measure Claude models.')
     process.exit(1)
   }
 
-  const models = modelsFromArgs()
   const rows = []
+  const rateLimitStreak = new Map()
+  const stopped = new Set()
   console.log(`Measuring ${QUESTIONS.length} questions on ${models.join(', ')}. This takes a few minutes.\n`)
 
   for (const [index, question] of QUESTIONS.entries()) {
@@ -129,9 +150,15 @@ async function main() {
     const literature = await literatureFor(topics)
 
     // Alternate which model goes first so neither always gets the warmer connection.
-    const order = index % 2 ? models.slice().reverse() : models
+    const order = (index % 2 ? models.slice().reverse() : models).filter((model) => !stopped.has(model))
     for (const model of order) {
       const answer = await askModel(model, question, stored, literature.papers, literature.ms)
+      const streak = answer.rateLimited ? (rateLimitStreak.get(model) || 0) + 1 : 0
+      rateLimitStreak.set(model, streak)
+      if (streak >= 2) {
+        stopped.add(model)
+        console.log(`${model}: rate limit hit twice in a row, so it is skipped for the remaining questions.`)
+      }
       const row = {
         n: index + 1,
         question,
@@ -143,6 +170,7 @@ async function main() {
         modelMs: answer.ms,
         totalMs: literature.ms + answer.ms,
         degraded: answer.degraded,
+        rateLimited: Boolean(answer.rateLimited),
         error: answer.error,
         usage: answer.result.usage,
         answeredBy: answer.result.model,
@@ -156,18 +184,20 @@ async function main() {
           ` (literature ${row.literatureCached ? 'cached' : seconds(row.literatureMs)}, model ${seconds(row.modelMs)})` +
           `${row.degraded ? `  DEGRADED ${row.error}` : ''}`,
       )
+      if (!isClaude(model) && PAUSE_MS > 0) await wait(PAUSE_MS)
     }
   }
 
   // The first question opens new connections; report it apart from the average, as step 12 asks.
   const summary = models.map((model) => {
     const mine = rows.filter((row) => row.model === model)
-    const warm = mine.filter((row) => row.n !== 1)
+    // Rate-limited calls are a free-tier artifact, so they stay out of the times (but count as degraded).
+    const warm = mine.filter((row) => row.n !== 1 && !row.rateLimited)
     const total = stats(warm.map((row) => row.totalMs))
     return {
       model,
       requests: mine.length,
-      first: mine[0] ? mine[0].totalMs : 0,
+      first: mine[0] && !mine[0].rateLimited ? mine[0].totalMs : 0,
       total,
       modelOnly: stats(warm.filter((row) => !row.degraded).map((row) => row.modelMs)),
       under5: warm.filter((row) => row.totalMs <= 5000).length,
@@ -177,10 +207,11 @@ async function main() {
       warmCount: warm.length,
     }
   })
-  const live = stats(rows.filter((row) => !row.literatureCached).map((row) => row.literatureMs))
+  const liveRows = [...new Map(rows.filter((row) => !row.literatureCached).map((row) => [row.n, row])).values()]
+  const live = stats(liveRows.map((row) => row.literatureMs))
 
   const table = [
-    '| Model | Average total | p90 | Worst | First request | Model avg | ≤ 5 s | > 10 s | Degraded | Cost per request |',
+    '| Model | Average total | p90 | Worst | First request | Model avg | ≤ 5 s | > 10 s | Degraded | Paid-tier cost per request |',
     '|---|---|---|---|---|---|---|---|---|---|',
     ...summary.map(
       (s) =>
@@ -192,13 +223,15 @@ async function main() {
   const report = [
     `# Assistant latency measurement (${new Date().toISOString().slice(0, 16).replace('T', ' ')} UTC)`,
     '',
-    `Run from a laptop with scripts/measure-assistant.mjs: ${QUESTIONS.length} questions, one at a time, real Europe PMC, OpenAlex and Claude APIs.`,
+    `Run from a laptop with scripts/measure-assistant.mjs: ${QUESTIONS.length} questions, one at a time, real Europe PMC, OpenAlex and model APIs.`,
     'Totals cover literature + model. Login, quota and Blobs are not included (about 0.2 s on Netlify).',
-    'Averages leave out the first question, which opens new connections.',
+    'Averages leave out the first question, which opens new connections, and any rate-limited calls.',
+    'Gemini ran on the free tier, so it cost nothing; the last column shows the paid-tier price for the same tokens.',
+    ...(stopped.size ? [`Stopped early after repeated rate limits: ${[...stopped].join(', ')}.`] : []),
     '',
     table,
     '',
-    `Live literature searches: ${rows.filter((row) => !row.literatureCached).length / models.length} of ${QUESTIONS.length} questions, average ${seconds(live.avg)}, worst ${seconds(live.max)}. The rest reused a cached topic pair.`,
+    `Live literature searches: ${liveRows.length} of ${QUESTIONS.length} questions, average ${seconds(live.avg)}, worst ${seconds(live.max)}. The rest reused a cached topic pair.`,
     '',
     '## Answers',
     '',
