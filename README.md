@@ -83,6 +83,10 @@ Legacy `/assets/*.html` URLs redirect to the matching React route. The old proje
 
 The browser never chooses or sends a user ID to the journal API. `netlify/functions/journal.mjs` derives the UUID from the verified Identity user and performs Supabase access on the server. Journal notes and moods share one record per user per local calendar day.
 
+## Resource assistant
+
+How the LLM resource assistant works, its settings, how to measure it, and the latest measurement: [docs/resource-assistant.md](docs/resource-assistant.md).
+
 ## Checks before a deploy
 
 ```sh
